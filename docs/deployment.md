@@ -27,8 +27,10 @@ Wrangler prints the deployed URL, for example `https://sculklink-relay.<your-sub
 | Name | Required | Purpose |
 | --- | --- | --- |
 | `RELAY_TOKEN_SECRET` | Yes | Signs session tokens. At least 32 bytes. Without it, every `/v2` route returns `503`. |
-| `TURN_KEY_ID` | For TURN | TURN key ID. |
-| `TURN_KEY_API_TOKEN` | For TURN | TURN key API token. |
+| `TURN_KEY_ID` | For Cloudflare TURN | TURN key ID. |
+| `TURN_KEY_API_TOKEN` | For Cloudflare TURN | TURN key API token. |
+| `COTURN_URLS` | For coturn | Variable, not a secret. 1 to 4 comma separated `turn:` or `turns:` URLs. |
+| `COTURN_SECRET` | For coturn | Secret shared with your coturn server. At least 32 bytes. |
 | `MOJANG_CERT_KEYS` | No | Comma separated base64 X.509 SPKI keys. Replaces the built in Mojang keys. |
 
 Changing `RELAY_TOKEN_SECRET` invalidates all tokens, and clients sign in again. Open sockets stay until their token expires.
@@ -73,11 +75,43 @@ npx wrangler secret put TURN_KEY_ID
 npx wrangler secret put TURN_KEY_API_TOKEN
 ```
 
-Without these secrets, `/v2/turn` returns `503`.
+Without these secrets or the [coturn settings](#own-turn-server-coturn), `/v2/turn` returns `503`.
 
 Any signed-in Minecraft account can get credentials and use TURN for other traffic, and rate limits do not cap bandwidth. Monitor Cloudflare usage and set spending controls.
 
 Credentials work until they expire or are revoked. A v1 relay issued them for up to 24 hours, so rotate the TURN key when you upgrade.
+
+## Own TURN server (coturn)
+
+The relay can issue credentials for your own coturn server. Add the URLs to `wrangler.toml`:
+
+```toml
+[vars]
+COTURN_URLS = "turn:turn.example.com:3478,turns:turn.example.com:5349"
+```
+
+Generate a secret with `openssl rand -base64 32`, then store it and deploy:
+
+```bash
+npx wrangler secret put COTURN_SECRET
+npx wrangler deploy
+```
+
+Set the matching options in `turnserver.conf`:
+
+```ini
+use-auth-secret
+static-auth-secret=<the COTURN_SECRET value>
+realm=turn.example.com
+```
+
+A `turns:` URL also needs a TLS certificate on the coturn server. The secret stays on the relay and the coturn server and never reaches players. Players get a username with an expiry time and a password derived from the secret, both valid for 1 hour.
+
+Both `COTURN_URLS` and `COTURN_SECRET` must be set. An invalid URL list or a short secret makes `/v2/turn` return `503`.
+
+coturn and Cloudflare TURN can run together. `/v2/turn` then returns your server first. If the Cloudflare request fails, it returns your server only.
+
+Any signed-in Minecraft account can get credentials. Use `denied-peer-ip` to block your private networks, and `total-quota` and `bps-capacity` to limit use.
 
 ## Local development
 
@@ -92,3 +126,7 @@ Set `signalRelayUrl` in `config/sculklink.json` on both host and joining clients
   "signalRelayUrl": "https://sculklink-relay.<your-subdomain>.workers.dev"
 }
 ```
+
+## For modpack makers
+
+Deploy this Worker to your own Cloudflare account, then ship `signalRelayUrl` in the pack's `config/sculklink.json`. All players who play together must use the same relay.

@@ -1,5 +1,6 @@
 import { UUID_PATTERN, authenticate, decodeBase64, hasTokenSecret, issueToken, verifyIdentity } from "./auth.js";
 import { invalidRequest, json, rateLimited, readJsonObject, text, tooLarge } from "./http.js";
+import { cloudflareServers, coturnServer, coturnUrls, hasCloudflareTurn, hasCoturn } from "./turn.js";
 
 export { AuthChallenge, Inbox } from "./objects.js";
 
@@ -9,7 +10,6 @@ const MAX_SESSION_REQUEST_BYTES = 4096;
 const MAX_SEND_REQUEST_BYTES = 16384;
 const MAX_MESSAGE_BYTES = 10240;
 const MAX_RECIPIENTS = 64;
-const TURN_TTL_SECONDS = 3600;
 
 const ROUTES = {
   "/v2/auth/challenge": { method: "POST", handler: createChallenge },
@@ -130,30 +130,18 @@ async function sendMessage(request, env) {
 async function createTurnCredentials(request, env) {
   const session = await authenticate(request, env);
   if (!session) return text("Unauthorized", 401);
-  if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) return text("TURN is not configured\n", 503);
+  const coturn = hasCoturn(env);
+  const cloudflare = hasCloudflareTurn(env);
+  const urls = coturn ? coturnUrls(env) : null;
+  if ((!coturn && !cloudflare) || (coturn && !urls)) return text("TURN is not configured\n", 503);
   if (!(await allows(env.TURN_RATE_LIMIT, clientIp(request)))
       || !(await allows(env.TURN_ACCOUNT_RATE_LIMIT, session.sub))) {
     return rateLimited();
   }
-  const unavailable = () => text("TURN credentials unavailable\n", 502);
-  try {
-    const response = await fetch(
-      `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(env.TURN_KEY_ID)}/credentials/generate-ice-servers`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({ ttl: TURN_TTL_SECONDS }),
-        signal: AbortSignal.timeout(8000)
-      }
-    );
-    if (!response.ok) return unavailable();
-    const { iceServers } = await response.json();
-    if (!Array.isArray(iceServers)) return unavailable();
-    return json({ iceServers });
-  } catch {
-    return unavailable();
-  }
+  const [own, hosted] = await Promise.all([
+    coturn ? coturnServer(env, urls, session.sub) : null,
+    cloudflare ? cloudflareServers(env) : null
+  ]);
+  if (!own && !hosted) return text("TURN credentials unavailable\n", 502);
+  return json({ iceServers: [...(own ? [own] : []), ...(hosted ?? [])] });
 }
