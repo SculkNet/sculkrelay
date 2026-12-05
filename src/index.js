@@ -1,173 +1,159 @@
-import { DurableObject } from "cloudflare:workers";
+import { UUID_PATTERN, authenticate, decodeBase64, hasTokenSecret, issueToken, verifyIdentity } from "./auth.js";
+import { invalidRequest, json, rateLimited, readJsonObject, text, tooLarge } from "./http.js";
 
-const TOPIC_PATTERN = /^sculklink-v1-[0-9a-f]{24}$/;
-const MAX_PAYLOAD_BYTES = 8192;
+export { AuthChallenge, Inbox } from "./objects.js";
+
+const V1_PATH_PATTERN = /^\/(?:turn-challenge|turn-credentials|sculklink-v1-[0-9a-f]{24}(?:\/ws)?)\/?$/;
+const CHALLENGE_PATTERN = /^[0-9a-f]{32}$/;
+const MAX_SESSION_REQUEST_BYTES = 4096;
+const MAX_SEND_REQUEST_BYTES = 16384;
+const MAX_MESSAGE_BYTES = 10240;
+const MAX_RECIPIENTS = 64;
+const TURN_TTL_SECONDS = 3600;
+
+const ROUTES = {
+  "/v2/auth/challenge": { method: "POST", handler: createChallenge },
+  "/v2/auth/session": { method: "POST", handler: createSession },
+  "/v2/inbox/ws": { method: "GET", handler: openInbox },
+  "/v2/send": { method: "POST", handler: sendMessage },
+  "/v2/turn": { method: "POST", handler: createTurnCredentials }
+};
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const segments = url.pathname.split("/").filter(Boolean);
-
-    if ((url.pathname === "/turn-challenge" || url.pathname === "/turn-credentials") && request.method === "POST") {
-      if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) {
-        return new Response("TURN is not configured\n", { status: 503 });
-      }
-      const ip = request.headers.get("CF-Connecting-IP");
-      if (!ip || !(await env.TURN_RATE_LIMIT.limit({ key: ip })).success) {
-        return new Response("Rate limit exceeded\n", { status: 429 });
-      }
-      try {
-        if (url.pathname === "/turn-challenge") {
-          const challenge = crypto.randomUUID().replaceAll("-", "");
-          const stub = env.TOPICS.get(env.TOPICS.idFromName(`turn-${challenge}`));
-          await stub.fetch("https://internal/turn-create", { method: "POST" });
-          return Response.json({ challenge }, { headers: { "Cache-Control": "no-store" } });
-        }
-        if (Number(request.headers.get("Content-Length") || "0") > 1024) {
-          return new Response("Invalid request\n", { status: 400 });
-        }
-        const body = await request.text();
-        if (body.length > 1024) return new Response("Invalid request\n", { status: 400 });
-        const { challenge, username } = JSON.parse(body);
-        if (typeof challenge !== "string" || !/^[0-9a-f]{32}$/.test(challenge)
-            || typeof username !== "string" || !/^[A-Za-z0-9_]{1,16}$/.test(username)) {
-          return new Response("Invalid request\n", { status: 400 });
-        }
-        const stub = env.TOPICS.get(env.TOPICS.idFromName(`turn-${challenge}`));
-        const consumed = await stub.fetch("https://internal/turn-consume", { method: "POST" });
-        if (!consumed.ok) return new Response("Challenge expired\n", { status: 401 });
-        const verifyUrl = new URL("https://sessionserver.mojang.com/session/minecraft/hasJoined");
-        verifyUrl.searchParams.set("username", username);
-        verifyUrl.searchParams.set("serverId", challenge);
-        const verified = await fetch(verifyUrl, { signal: AbortSignal.timeout(8000) });
-        if (!verified.ok) return new Response("Minecraft authentication failed\n", { status: 401 });
-        const profile = await verified.json();
-        if (typeof profile.id !== "string" || !/^[0-9a-f]{32}$/i.test(profile.id)) {
-          return new Response("Minecraft authentication failed\n", { status: 401 });
-        }
-        if (!(await env.TURN_ACCOUNT_RATE_LIMIT.limit({ key: profile.id.toLowerCase() })).success) {
-          return new Response("Rate limit exceeded\n", { status: 429 });
-        }
-        const response = await fetch(
-          `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(env.TURN_KEY_ID)}/credentials/generate-ice-servers`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`,
-              "Content-Type": "application/json"
-            },
-            body: JSON.stringify({ ttl: 86400 })
-          }
-        );
-        if (!response.ok) return new Response("TURN credentials unavailable\n", { status: 502 });
-        return new Response(response.body, {
-          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" }
-        });
-      } catch {
-        return new Response("TURN credentials unavailable\n", { status: 502 });
-      }
+    if (url.pathname === "/" && request.method === "GET") return text("SculkLink signaling relay\n", 200);
+    if (V1_PATH_PATTERN.test(url.pathname)) return text("SculkLink update required", 410);
+    if (!Object.hasOwn(ROUTES, url.pathname)) return text("Not found\n", 404);
+    const route = ROUTES[url.pathname];
+    if (request.method !== route.method) return text("Method not allowed\n", 405);
+    if (!hasTokenSecret(env)) return text("Relay is not configured\n", 503);
+    try {
+      return await route.handler(request, env, url);
+    } catch (error) {
+      console.error("Request failed", url.pathname, error);
+      return text("Internal error\n", 500);
     }
-
-    if (segments.length === 0) {
-      return new Response("SculkLink signaling relay\n", { status: 200 });
-    }
-
-    const topic = segments[0];
-    if (!TOPIC_PATTERN.test(topic)) {
-      return new Response("Invalid topic\n", { status: 400 });
-    }
-
-    const id = env.TOPICS.idFromName(topic);
-    const stub = env.TOPICS.get(id);
-
-    if (request.method === "GET" && segments.length === 2 && segments[1] === "ws") {
-      if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket") {
-        return new Response("Expected WebSocket upgrade\n", { status: 426 });
-      }
-      return stub.fetch(request);
-    }
-
-    if (request.method === "POST" && segments.length === 1) {
-      const contentLength = Number(request.headers.get("Content-Length") || "0");
-      if (contentLength > MAX_PAYLOAD_BYTES) {
-        return new Response("Payload too large\n", { status: 413 });
-      }
-      return stub.fetch(request);
-    }
-
-    return new Response("Not found\n", { status: 404 });
   }
 };
 
-export class TopicRoom extends DurableObject {
-  async fetch(request) {
-    const url = new URL(request.url);
-    if (url.pathname === "/turn-create" && request.method === "POST") {
-      await this.ctx.storage.put("turnExpires", Date.now() + 60000);
-      await this.ctx.storage.setAlarm(Date.now() + 60000);
-      return new Response(null, { status: 204 });
-    }
-    if (url.pathname === "/turn-consume" && request.method === "POST") {
-      const valid = await this.ctx.storage.transaction(async txn => {
-        const expires = await txn.get("turnExpires");
-        await txn.delete("turnExpires");
-        return typeof expires === "number" && expires > Date.now();
-      });
-      return new Response(null, { status: valid ? 204 : 401 });
-    }
-    const topic = url.pathname.split("/").filter(Boolean)[0] || "";
+async function allows(limiter, key) {
+  return Boolean(key) && (await limiter.limit({ key })).success;
+}
 
-    if (request.method === "GET") {
-      const pair = new WebSocketPair();
-      const [client, server] = Object.values(pair);
-      this.ctx.acceptWebSocket(server);
-      server.send(JSON.stringify({ event: "open", topic }));
-      return new Response(null, { status: 101, webSocket: client });
-    }
+const clientIp = request => request.headers.get("CF-Connecting-IP");
 
-    if (request.method === "POST") {
-      const body = await request.text();
-      if (body.length === 0 || body.length > MAX_PAYLOAD_BYTES) {
-        return new Response("Invalid payload size\n", { status: 400 });
+function challengeStub(env, challenge) {
+  return env.CHALLENGES.get(env.CHALLENGES.idFromName(`challenge:${challenge}`));
+}
+
+function inboxStub(env, profileId) {
+  return env.INBOXES.get(env.INBOXES.idFromName(`inbox:${profileId}`));
+}
+
+async function createChallenge(request, env) {
+  if (!(await allows(env.AUTH_CHALLENGE_RATE_LIMIT, clientIp(request)))) return rateLimited();
+  const challenge = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, "0")).join("");
+  await challengeStub(env, challenge).create();
+  return json({ challenge });
+}
+
+async function createSession(request, env, url) {
+  if (!(await allows(env.AUTH_SESSION_RATE_LIMIT, clientIp(request)))) return rateLimited();
+  const { value, error } = await readJsonObject(request, MAX_SESSION_REQUEST_BYTES,
+    ["profileId", "keyExpiresAt", "publicKey", "keySignature", "challenge", "signature"]);
+  if (error) return error;
+  const { profileId, keyExpiresAt, challenge } = value;
+  const publicKey = decodeBase64(value.publicKey);
+  const keySignature = decodeBase64(value.keySignature);
+  const signature = decodeBase64(value.signature);
+  if (typeof profileId !== "string" || !UUID_PATTERN.test(profileId)
+      || !Number.isSafeInteger(keyExpiresAt) || keyExpiresAt <= 0
+      || typeof challenge !== "string" || !CHALLENGE_PATTERN.test(challenge)
+      || !publicKey || !keySignature || !signature) {
+    return invalidRequest();
+  }
+  const verified = await verifyIdentity(env, {
+    profileId,
+    keyExpiresAt,
+    publicKey,
+    keySignature,
+    signature,
+    message: `sculklink-relay-auth-v2\n${url.origin}\n${challenge}\n${profileId}`
+  });
+  if (!verified || !(await challengeStub(env, challenge).consume())) return text("Authentication failed", 401);
+  // Checked last, so others cannot use up a profile's limit.
+  if (!(await allows(env.AUTH_PROFILE_RATE_LIMIT, profileId))) return rateLimited();
+  return json(await issueToken(env, profileId, keyExpiresAt));
+}
+
+async function openInbox(request, env) {
+  const session = await authenticate(request, env);
+  if (!session) return text("Unauthorized", 401);
+  if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket") {
+    return text("Expected WebSocket upgrade\n", 426);
+  }
+  // Do not forward the token to the Inbox.
+  return inboxStub(env, session.sub).fetch("https://internal/ws", {
+    headers: { Upgrade: "websocket", "X-Token-Expires": String(session.exp) }
+  });
+}
+
+async function sendMessage(request, env) {
+  const session = await authenticate(request, env);
+  if (!session) return text("Unauthorized", 401);
+  const { value, error } = await readJsonObject(request, MAX_SEND_REQUEST_BYTES, ["to", "body"]);
+  if (error) return error;
+  const { to, body } = value;
+  if (!Array.isArray(to) || to.length < 1 || to.length > MAX_RECIPIENTS
+      || !to.every(id => typeof id === "string" && UUID_PATTERN.test(id) && id !== session.sub)
+      || new Set(to).size !== to.length
+      || typeof body !== "string") {
+    return invalidRequest();
+  }
+  if (new TextEncoder().encode(body).byteLength > MAX_MESSAGE_BYTES) return tooLarge();
+
+  const senderChecks = await Promise.all(to.map(() => allows(env.SEND_SENDER_RATE_LIMIT, session.sub)));
+  if (!senderChecks.every(Boolean)) return rateLimited();
+  // Skip recipients over the pair limit instead of failing the whole request.
+  const pairChecks = await Promise.all(to.map(id => allows(env.SEND_PAIR_RATE_LIMIT, `${session.sub}:${id}`)));
+  const recipients = to.filter((_, index) => pairChecks[index]);
+  if (recipients.length === 0) return rateLimited();
+
+  const frame = JSON.stringify({ event: "message", from: session.sub, ts: Date.now(), body });
+  // Delivery failures are hidden, so the response does not show who is online.
+  await Promise.allSettled(recipients.map(async id => inboxStub(env, id).deliver(frame)));
+  return json({ ok: true }, 202);
+}
+
+async function createTurnCredentials(request, env) {
+  const session = await authenticate(request, env);
+  if (!session) return text("Unauthorized", 401);
+  if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) return text("TURN is not configured\n", 503);
+  if (!(await allows(env.TURN_RATE_LIMIT, clientIp(request)))
+      || !(await allows(env.TURN_ACCOUNT_RATE_LIMIT, session.sub))) {
+    return rateLimited();
+  }
+  const unavailable = () => text("TURN credentials unavailable\n", 502);
+  try {
+    const response = await fetch(
+      `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(env.TURN_KEY_ID)}/credentials/generate-ice-servers`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ ttl: TURN_TTL_SECONDS }),
+        signal: AbortSignal.timeout(8000)
       }
-
-      const frame = JSON.stringify({
-        event: "message",
-        topic,
-        message: body
-      });
-
-      for (const ws of this.ctx.getWebSockets()) {
-        try {
-          ws.send(frame);
-        } catch {
-          try {
-            ws.close(1011, "send failed");
-          } catch {
-            // Socket already closed.
-          }
-        }
-      }
-
-      return new Response("ok\n", { status: 200 });
-    }
-
-    return new Response("Method not allowed\n", { status: 405 });
-  }
-
-  async alarm() {
-    await this.ctx.storage.deleteAll();
-  }
-
-  webSocketMessage() {
-    // Clients only receive signaling frames over WebSocket; publishes use HTTP POST.
-  }
-
-  webSocketClose(ws) {
-    try {
-      ws.close();
-    } catch {
-      // Socket already closed.
-    }
+    );
+    if (!response.ok) return unavailable();
+    const { iceServers } = await response.json();
+    if (!Array.isArray(iceServers)) return unavailable();
+    return json({ iceServers });
+  } catch {
+    return unavailable();
   }
 }

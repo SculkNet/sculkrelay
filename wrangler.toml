@@ -12,10 +12,45 @@ name = "TURN_ACCOUNT_RATE_LIMIT"
 namespace_id = "1002"
 simple = { limit = 5, period = 60 }
 
+[[ratelimits]]
+name = "AUTH_CHALLENGE_RATE_LIMIT"
+namespace_id = "1003"
+simple = { limit = 20, period = 60 }
+
+[[ratelimits]]
+name = "AUTH_SESSION_RATE_LIMIT"
+namespace_id = "1004"
+simple = { limit = 20, period = 60 }
+
+[[ratelimits]]
+name = "AUTH_PROFILE_RATE_LIMIT"
+namespace_id = "1005"
+simple = { limit = 6, period = 60 }
+
+# Each recipient counts as one message.
+[[ratelimits]]
+name = "SEND_SENDER_RATE_LIMIT"
+namespace_id = "1006"
+simple = { limit = 300, period = 60 }
+
+[[ratelimits]]
+name = "SEND_PAIR_RATE_LIMIT"
+namespace_id = "1007"
+simple = { limit = 30, period = 60 }
+
 [[durable_objects.bindings]]
-name = "TOPICS"
-class_name = "TopicRoom"
+name = "CHALLENGES"
+class_name = "AuthChallenge"
+
+[[durable_objects.bindings]]
+name = "INBOXES"
+class_name = "Inbox"
 
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["TopicRoom"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["AuthChallenge", "Inbox"]
+deleted_classes = ["TopicRoom"]
